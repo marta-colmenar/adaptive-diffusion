@@ -24,3 +24,6 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 .env
+# policy experiment outputs (analysis tables/figures can be force-added)
+results_policies/
+results_policies_debug/

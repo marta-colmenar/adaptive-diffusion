@@ -1,94 +1,34 @@
 #!/bin/bash
-# run_all_policies.sh
-# ====================
-# Master launcher: submits the full pipeline for one dataset.
+# Submit the full policy experiment: GPU sampling array + CPU analysis after it.
 #
-# Usage:
-#   bash run_all_policies.sh bern 3
-#   bash run_all_policies.sh wa   3
-#
-# Pipeline order:
-#   1. Compute A6 population order  (job_pop_order.sh)
-#   2. Sample all policies in parallel array jobs  (job_policy_array.sh)
-#      -- pop_order waits for step 1 to finish
-#   3. Merge parts  (merge_policy_parts.py, inline after each policy)
-#   4. Compute metrics  (job_metrics.sh)
-#   5. Plot  (inline, CPU-only)
-
+#   bash run_all_policies.sh bern 3            # full run
+#   N_SHARDS=2 bash run_all_policies.sh bern 3 # split every policy over 2 GPUs
+#   DEBUG=1 bash run_all_policies.sh bern 3    # 64 test patients, results_policies_debug/
+#   MAX_PARALLEL=1 bash run_all_policies.sh bern 3   # at most 1 GPU at a time (default 2)
+set -euo pipefail
+cd "$(dirname "$0")"
 DATASET=${1:-bern}
 N_VF=${2:-3}
-N_PARTS=4           # number of SLURM array tasks per policy
-N_SAMPLES=2500      # total test samples (N_PARTS × SAMPLES_PER_JOB in job_policy_array.sh)
-NUM_MC=100
+N_SHARDS=${N_SHARDS:-1}
+N_TASKS=$(( 7 * N_SHARDS - 1 ))   # 7 diffusion policies (see POLICIES in job_policies.sh)
+OUT=results_policies
+TIME=24:00:00
+if [[ -n "${DEBUG:-}" ]]; then OUT=results_policies_debug; TIME=01:00:00; fi
+mkdir -p logs
 
-RESULTS_DIR=/storage/homefs/mc21s017/results/
-DATA_PATH=/storage/homefs/mc21s017/data_vf/
-FIGS_DIR=${RESULTS_DIR}figures/
+MAX_PARALLEL=${MAX_PARALLEL:-2}   # concurrent GPUs; full run ~8.5 GPU-h total (~4.5 h wall at 2)
+SAMPLE_JOB=$(N_SHARDS=${N_SHARDS} sbatch --parsable --array=0-${N_TASKS}%${MAX_PARALLEL} --time=${TIME} \
+             --export=ALL job_policies.sh "${DATASET}" "${N_VF}")
+echo "sampling array: ${SAMPLE_JOB} (tasks 0-${N_TASKS})"
 
-mkdir -p logs ${RESULTS_DIR} ${FIGS_DIR}
+PLS_JOB=$(sbatch --parsable job_sors.sh "${DATASET}" "${N_VF}")     # SORS baseline, CPU, ~1 min, runs in parallel
+echo "SORS baseline:  ${PLS_JOB}"
+if [[ -n "${DEBUG:-}" ]]; then echo "(DEBUG: SORS writes the full test set to results_policies/; analysis of the debug dir skips it)"; fi
 
-echo "========================================================"
-echo " Adaptive Diffusion – Policy Comparison Pipeline"
-echo " Dataset: ${DATASET}  n_vf: ${N_VF}"
-echo "========================================================"
-
-# ── Step 1: population order ──────────────────────────────────────────────────
-echo ""
-echo "[1/5] Submitting A6 population order job..."
-POP_JOB=$(sbatch --parsable job_pop_order.sh ${DATASET} ${N_VF})
-echo "      Job ID: ${POP_JOB}"
-
-# ── Step 2: sampling (all policies in parallel) ───────────────────────────────
-echo ""
-echo "[2/5] Submitting sampling jobs..."
-
-# Fixed policies (no dependency on pop order, batch inference)
-for POLICY in random growing max_variance max_entropy mse_oracle; do
-    JID=$(sbatch --parsable \
-        --job-name="pol_${POLICY:0:8}" \
-        job_policy_array.sh ${POLICY} ${DATASET} ${N_VF})
-    echo "      ${POLICY}: Job ${JID}"
-    eval "JID_${POLICY//_/}=${JID}"
-done
-
-# pop_order depends on pop order computation
-JID_poporder=$(sbatch --parsable \
-    --job-name="pol_pop_ord" \
-    --dependency=afterok:${POP_JOB} \
-    job_policy_array.sh pop_order ${DATASET} ${N_VF})
-echo "      pop_order: Job ${JID_poporder} (after ${POP_JOB})"
-
-# ── Step 3: merge parts (after all sampling done) ────────────────────────────
-# Build dependency list
-ALL_SAMPLE_JOBS="${JID_random}:${JID_growing}:${JID_maxvariance}:${JID_maxentropy}:${JID_mseoracle}:${JID_poporder}"
-
-echo ""
-echo "[3/5] Will merge parts after all sampling jobs complete."
-echo "      Run manually when done:"
-echo ""
-for POLICY in random growing pop_order max_variance max_entropy mse_oracle; do
-    echo "  python merge_policy_parts.py \\"
-    echo "      --results_dir ${RESULTS_DIR} \\"
-    echo "      --policy ${POLICY} --dataset ${DATASET} --n_vf ${N_VF} \\"
-    echo "      --n_parts ${N_PARTS} --num_mc ${NUM_MC}"
-done
-echo ""
-
-# ── Step 4: metrics ───────────────────────────────────────────────────────────
-echo "[4/5] Submit metrics job (run after merging):"
-echo "  sbatch job_metrics.sh ${DATASET} ${N_VF}"
-echo ""
-
-# ── Step 5: figures ───────────────────────────────────────────────────────────
-echo "[5/5] Plot (run after metrics):"
-echo "  python plot_policy_comparison.py \\"
-echo "      --metrics_dir ${RESULTS_DIR}metrics/ \\"
-echo "      --dataset ${DATASET} \\"
-echo "      --data_path ${DATA_PATH} \\"
-echo "      --output_dir ${FIGS_DIR} \\"
-echo "      --budget_k 20"
-echo ""
-echo "========================================================"
-echo " Sampling job IDs submitted. Monitor with:"
-echo "   squeue -u \$USER"
-echo "========================================================"
+ANALYSIS_JOB=$(sbatch --parsable --dependency=afterany:${SAMPLE_JOB}:${PLS_JOB} \
+    --job-name=vf_policies_analysis --partition=epyc2 --nodes=1 --cpus-per-task=4 --mem=32G \
+    --time=02:00:00 --output=logs/policies_analysis_%j.out \
+    --wrap "module load Anaconda3; eval \"\$(conda shell.bash hook)\"; \
+            python -u analyze_policies.py --dataset ${DATASET} --n_vf ${N_VF} --results_dir ${OUT}")
+echo "analysis:       ${ANALYSIS_JOB} (runs after the array; uses whatever policies finished)"
+echo "results:        $(pwd)/${OUT}/${DATASET}_${N_VF}vf/analysis/"
